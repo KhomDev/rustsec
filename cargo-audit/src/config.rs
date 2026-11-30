@@ -1,6 +1,10 @@
 //! The configuration file
 
-use std::{fs, path::PathBuf, str::FromStr};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use rustsec::{WarningKind, advisory, report};
 use serde::{Deserialize, Serialize};
@@ -43,32 +47,20 @@ impl AuditConfig {
     pub fn load(cli: &AuditCommand) -> Result<Self, Error> {
         // Check if the config file exists, and if it does not, ignore it.
         //
-        // The order of precedence for which config file to use is:
-        // 1. The current project's `.cargo` configuration directory.
-        // 2. The current user's home directory configuration.
+        // Both files can exist at the same time. The project's `.cargo`
+        // configuration takes precedence section by section, and a section the
+        // project file omits comes from the user's home directory
+        // configuration.
 
-        let mut base = None;
-        if let Ok(home) = home::cargo_home() {
-            let home_config = home.join(CONFIG_FILE);
-            if home_config.exists() {
-                base = Some(home.join(CONFIG_FILE));
-            }
-        };
+        let home_config = home::cargo_home()
+            .ok()
+            .map(|home| home.join(CONFIG_FILE))
+            .filter(|path| path.exists());
 
-        let project_config_filename = PathBuf::from("./.cargo").join(CONFIG_FILE);
-        if project_config_filename.exists() {
-            base = Some(project_config_filename);
-        }
+        let project_config =
+            Some(PathBuf::from("./.cargo").join(CONFIG_FILE)).filter(|path| path.exists());
 
-        let mut config = match base {
-            Some(path) => {
-                let toml_string = fs::read_to_string(&path).map_err(|e| {
-                    ErrorKind::Config.context(format!("couldn't read {}: {e}", path.display()))
-                })?;
-                toml::from_str(&toml_string).map_err(|e| ErrorKind::Parse.context(e))?
-            }
-            None => Self::default(),
-        };
+        let mut config = load_config_files(home_config, project_config)?;
 
         config.apply(cli)?;
         Ok(config)
@@ -479,7 +471,141 @@ fn default_true() -> bool {
     true
 }
 
+/// One `audit.toml` file, with each section kept optional.
+///
+/// Keeping the sections optional is what lets a section the project file omits
+/// be filled in from the home directory file: after deserialization into
+/// [`AuditConfig`] every section would have its default value, and a default
+/// cannot be told apart from a section the file never set.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditConfigLayer {
+    advisories: Option<AdvisoryConfig>,
+    database: Option<DatabaseConfig>,
+    output: Option<OutputConfig>,
+    target: Option<TargetConfig>,
+    yanked: Option<YankedConfig>,
+}
+
+impl AuditConfigLayer {
+    /// A section set in this file replaces the same section of `fallback` as a
+    /// whole; a section this file omits is taken from `fallback`.
+    fn resolve(self, fallback: Self) -> AuditConfig {
+        AuditConfig {
+            advisories: self.advisories.or(fallback.advisories).unwrap_or_default(),
+            database: self.database.or(fallback.database).unwrap_or_default(),
+            output: self.output.or(fallback.output).unwrap_or_default(),
+            target: self.target.or(fallback.target).unwrap_or_default(),
+            yanked: self.yanked.or(fallback.yanked).unwrap_or_default(),
+        }
+    }
+
+    fn resolve_default(self) -> AuditConfig {
+        self.resolve(Self::default())
+    }
+}
+
+/// Load the home and project config files that exist and resolve them into one
+/// configuration. The project file takes precedence section by section; see
+/// [`AuditConfigLayer::resolve`].
+fn load_config_files(
+    home: Option<PathBuf>,
+    project: Option<PathBuf>,
+) -> Result<AuditConfig, Error> {
+    match (home, project) {
+        (Some(home), Some(project)) => {
+            let home_layer = read_config_layer(&home)?;
+            Ok(read_config_layer(&project)?.resolve(home_layer))
+        }
+        (Some(path), None) | (None, Some(path)) => Ok(read_config_layer(&path)?.resolve_default()),
+        (None, None) => Ok(AuditConfig::default()),
+    }
+}
+
+/// Read an `audit.toml` file into its typed sections.
+fn read_config_layer(path: &Path) -> Result<AuditConfigLayer, Error> {
+    let toml_string = fs::read_to_string(path)
+        .map_err(|e| ErrorKind::Config.context(format!("couldn't read {}: {e}", path.display())))?;
+    toml::from_str(&toml_string).map_err(|e| ErrorKind::Parse.context(e))
+}
+
 /// Name of the configuration file
 ///
 /// This file allows setting some default auditing options.
 const CONFIG_FILE: &str = "audit.toml";
+
+#[cfg(test)]
+mod tests {
+    use super::{AuditConfigLayer, load_config_files};
+    use std::{fs, path::PathBuf};
+
+    /// A temporary directory that two config files can be written into.
+    struct ConfigFiles(tempfile::TempDir);
+
+    impl ConfigFiles {
+        fn new() -> Self {
+            Self(tempfile::tempdir().unwrap())
+        }
+
+        fn write(&self, name: &str, body: &str) -> PathBuf {
+            let path = self.0.path().join(name);
+            fs::write(&path, body).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn project_advisories_keep_the_home_database_section() {
+        let dir = ConfigFiles::new();
+        let home = dir.write(
+            "home.toml",
+            "[database]\npath = \"/home/db\"\nfetch = false\n",
+        );
+        let project = dir.write("project.toml", "[advisories]\nignore = []\n");
+        let config = load_config_files(Some(home), Some(project)).unwrap();
+        assert_eq!(config.database.path.unwrap().to_str(), Some("/home/db"));
+        assert!(!config.database.fetch);
+        assert!(config.advisories.ignore.is_empty());
+    }
+
+    #[test]
+    fn project_section_replaces_the_home_section_as_a_whole() {
+        let dir = ConfigFiles::new();
+        let home = dir.write(
+            "home.toml",
+            "[database]\nurl = \"https://example.invalid/db\"\nfetch = false\n",
+        );
+        let project = dir.write("project.toml", "[database]\npath = \"/project/db\"\n");
+        let config = load_config_files(Some(home), Some(project)).unwrap();
+        assert_eq!(config.database.path.unwrap().to_str(), Some("/project/db"));
+        // The project section wins as a whole, so the home url and fetch do
+        // not carry over.
+        assert_eq!(config.database.url, None);
+        assert!(config.database.fetch);
+    }
+
+    #[test]
+    fn a_section_only_the_home_file_sets_is_kept() {
+        let dir = ConfigFiles::new();
+        let home = dir.write("home.toml", "[yanked]\nenabled = false\n");
+        let project = dir.write("project.toml", "[advisories]\nignore = []\n");
+        let config = load_config_files(Some(home), Some(project)).unwrap();
+        assert!(!config.yanked.enabled);
+    }
+
+    #[test]
+    fn a_single_file_is_read_as_before() {
+        let dir = ConfigFiles::new();
+        let home = dir.write("home.toml", "[database]\nfetch = false\n");
+        let config = load_config_files(Some(home), None).unwrap();
+        assert!(!config.database.fetch);
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_still_rejected() {
+        let dir = ConfigFiles::new();
+        let home = dir.write("home.toml", "[unknown]\nkey = 1\n");
+        assert!(load_config_files(Some(home), None).is_err());
+        assert!(toml::from_str::<AuditConfigLayer>("[unknown]\nkey = 1\n").is_err());
+    }
+}
