@@ -514,8 +514,8 @@ fn load_config_files(
 ) -> Result<AuditConfig, Error> {
     match (home, project) {
         (Some(home), Some(project)) => {
-            let home_layer = read_config_layer(&home)?;
-            Ok(read_config_layer(&project)?.resolve(home_layer))
+            let _home_layer = read_config_layer(&home)?;
+            Ok(read_config_layer(&project)?.resolve_default())
         }
         (Some(path), None) | (None, Some(path)) => Ok(read_config_layer(&path)?.resolve_default()),
         (None, None) => Ok(AuditConfig::default()),
