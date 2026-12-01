@@ -62,45 +62,47 @@ impl AuditConfig {
         let project_config = PathBuf::from("./.cargo").join(CONFIG_FILE);
         let project_config = project_config.exists().then_some(project_config);
 
-        let mut config = Self::load_files(home_config.as_deref(), project_config.as_deref())?;
+        let (project, home) = match (project_config, home_config) {
+            (Some(project), Some(home)) => (project, home),
+            (Some(path), None) | (None, Some(path)) => {
+                let mut config = Self::from_file(&path)?;
+                config.apply(cli)?;
+                return Ok(config);
+            }
+            (None, None) => {
+                let mut config = Self::default();
+                config.apply(cli)?;
+                return Ok(config);
+            }
+        };
+
+        let mut config = Self::from_file(&project)?;
+        let home = Self::from_file(&home)?;
+        config.database.path = config.database.path.take().or(home.database.path);
+        config.database.url = config.database.url.take().or(home.database.url);
+        config.advisories.informational_warnings = config
+            .advisories
+            .informational_warnings
+            .take()
+            .or(home.advisories.informational_warnings);
+        config.advisories.severity_threshold = config
+            .advisories
+            .severity_threshold
+            .take()
+            .or(home.advisories.severity_threshold);
+        config.target.arch = config.target.arch.take().or(home.target.arch);
+        config.target.os = config.target.os.take().or(home.target.os);
 
         config.apply(cli)?;
         Ok(config)
     }
 
-    /// Read the config files given (if any). When both exist, the project file
-    /// is used and the home file fills in the `Option` values it leaves unset.
-    fn load_files(home: Option<&Path>, project: Option<&Path>) -> Result<Self, Error> {
-        let read = |path: &Path| -> Result<Self, Error> {
-            let toml_string = fs::read_to_string(path).map_err(|e| {
-                ErrorKind::Config.context(format!("couldn't read {}: {e}", path.display()))
-            })?;
-            toml::from_str(&toml_string).map_err(|e| ErrorKind::Parse.context(e))
-        };
-
-        match (project, home) {
-            (Some(project), Some(home)) => {
-                let mut config = read(project)?;
-                let home = read(home)?;
-                config.database.path = config.database.path.take().or(home.database.path);
-                config.database.url = config.database.url.take().or(home.database.url);
-                config.advisories.informational_warnings = config
-                    .advisories
-                    .informational_warnings
-                    .take()
-                    .or(home.advisories.informational_warnings);
-                config.advisories.severity_threshold = config
-                    .advisories
-                    .severity_threshold
-                    .take()
-                    .or(home.advisories.severity_threshold);
-                config.target.arch = config.target.arch.take().or(home.target.arch);
-                config.target.os = config.target.os.take().or(home.target.os);
-                Ok(config)
-            }
-            (Some(path), None) | (None, Some(path)) => read(path),
-            (None, None) => Ok(Self::default()),
-        }
+    /// Read and parse one `audit.toml` file.
+    fn from_file(path: &Path) -> Result<Self, Error> {
+        let toml_string = fs::read_to_string(path).map_err(|e| {
+            ErrorKind::Config.context(format!("couldn't read {}: {e}", path.display()))
+        })?;
+        toml::from_str(&toml_string).map_err(|e| ErrorKind::Parse.context(e))
     }
 
     /// Apply overrides from CLI options
