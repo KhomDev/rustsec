@@ -336,6 +336,19 @@ mod tests {
     }
 
     #[test]
+    fn malformed_numeric_parts_test() {
+        for id in [
+            "RUSTSEC-+2020-0001",
+            "RUSTSEC-02020-0001",
+            "RUSTSEC-2020-+0001",
+            "CVE-2020-+1000168",
+            "TALOS-+2017-0468",
+        ] {
+            assert!(id.parse::<Id>().is_err(), "{id}");
+        }
+    }
+
+    #[test]
     fn talos_id_test() {
         let talos_id = EXAMPLE_TALOS_ID.parse::<Id>().unwrap();
         assert_eq!(talos_id.kind(), IdKind::Talos);
