@@ -211,24 +211,26 @@ fn parse_year(advisory_id: &str) -> Result<u32, Error> {
     let mut parts = advisory_id.split('-');
     parts.next().unwrap();
 
-    let year = match parts.next().unwrap().parse::<u32>() {
-        Ok(n) => match n {
-            YEAR_MIN..=YEAR_MAX => n,
-            _ => fail!(
-                ErrorKind::Parse,
-                "out-of-range year in advisory ID: {}",
-                advisory_id
-            ),
-        },
-        _ => fail!(
+    let year_str = parts.next().unwrap();
+    if year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        fail!(
             ErrorKind::Parse,
             "malformed year in advisory ID: {}",
             advisory_id
-        ),
-    };
+        );
+    }
+
+    let year = year_str.parse::<u32>().unwrap();
+    if !(YEAR_MIN..=YEAR_MAX).contains(&year) {
+        fail!(
+            ErrorKind::Parse,
+            "out-of-range year in advisory ID: {}",
+            advisory_id
+        );
+    }
 
     if let Some(num) = parts.next() {
-        if num.parse::<u32>().is_err() {
+        if !num.bytes().all(|b| b.is_ascii_digit()) || num.parse::<u32>().is_err() {
             fail!(ErrorKind::Parse, "malformed advisory ID: {}", advisory_id);
         }
     } else {
